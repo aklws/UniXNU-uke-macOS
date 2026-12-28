@@ -39,6 +39,11 @@ on:
         required: true
         default: true
         type: boolean
+      build_images:
+        description: "Build the images job (boot/vendor_boot/data seed)"
+        required: true
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -54,6 +59,7 @@ env:
 
 jobs:
   images:
+    if: inputs.build_images
     runs-on: macos-26
     timeout-minutes: 360
     steps:
