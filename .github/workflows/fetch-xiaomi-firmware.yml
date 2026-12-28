@@ -124,6 +124,16 @@ jobs:
           path: ${{ inputs.checkout_path || 'UniXNU-uke' }}/.cache/firmware
           key: uke-xiaomi-firmware-${{ inputs.checkout_path || 'UniXNU-uke' }}-${{ inputs.cache_key || 'v1' }}
 
+      # Fork addition: expose the firmware cache as a downloadable artifact so a
+      # local (self-hosted / VM) build can seed device/.cache/firmware.
+      - name: Upload firmware cache as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaomi-firmware-cache
+          path: ${{ inputs.checkout_path || 'UniXNU-uke' }}/.cache/firmware
+          if-no-files-found: error
+
       - name: Clean up extracted firmware and temp files
         if: always()
         run: |
