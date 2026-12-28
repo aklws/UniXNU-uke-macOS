@@ -1,0 +1,598 @@
+name: build-macos-images
+
+# One-dispatch image build for a 8+256 GB uke (Xiaomi Pad 7):
+#   images  = Data seed (192 GiB, skip Setup, auto-login) -> Pass 1 bootstrap ->
+#             staged prelink candidate -> package (kernel, UEFI, payload) ->
+#             boot.img + vendor_boot.img (payload in the stock vendor ramdisk)
+#   userdata = the SHNGROOT root image (OS + SystemOS + App windows + the three
+#             root-policy block tables) split into <2 GB parts on a GitHub Release.
+#
+# This is docs/BRINGUP-MACOS27-UKE-20261219.md as a workflow: the verified 256 GB
+# args (-v -uketextconsole gpu-metal=2 bluetooth=0 native-ufs-mcq=0, one-time
+# data-reset=1 install entry), the PlatformPeiLibNull/gated-SecParti UEFI build,
+# and the auto-login Data seed that avoids the keyboard-less Setup Assistant.
+# Board defaults already carry the 256 GB geometry (last_lba 0x38417fa,
+# data_gib 192), so a 128 GB unit would need board.toml overrides this workflow
+# does not apply.
+#
+# Inputs (all optional): the stock vendor_boot_a.img comes from the release tag
+# below (upload `fastboot fetch vendor_boot_a out.img` output there); userdata
+# publishes to its own release tag.
+
+on:
+  workflow_dispatch:
+    inputs:
+      data_gib:
+        description: "Logical Data container size in GiB (must fit the 225.0 GiB userdata of the 256 GB unit)"
+        required: true
+        default: "192"
+      seed_user:
+        description: "Local administrator the seed creates (password: secret UNIXNU_SEED_PASSWORD)"
+        required: true
+        default: "unixnu"
+      inputs_release_tag:
+        description: "Release tag holding the device's stock vendor_boot_a.img (empty = skip vendor_boot step)"
+        required: false
+        default: "uke-images-inputs"
+      build_userdata:
+        description: "Also build and publish the userdata root image"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: uke-images-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+
+jobs:
+  images:
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      # feeds.toml pins the SoC layer as a sibling checkout; nothing else creates it.
+      - name: Check out the SM7675 SoC layer (feeds.toml pin)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('device/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git']); print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt); sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha"
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Check out the device firmware (uefi-uke)
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/uefi-uke
+          path: uefi-uke
+          submodules: recursive
+
+      # docs/BRINGUP 1.1, hardware-verified: gate SecParti.cfg behind UKE_VENDOR_HW,
+      # PlatformPeiLib -> SiliciumNullPkg PlatformPeiLibNull (the OS3 XBL
+      # EFI_KERNEL_PROTOCOL SEC exception). Upstream PR: TongHuaQWQ/uefi-uke#7.
+      - name: Apply the verified uke UEFI fixes
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          raw = pathlib.Path('uefi-uke/Platforms/Xiaomi/ukePkg/Include/RAW.inc')
+          s = raw.read_text()
+          if '!if $(UKE_VENDOR_HW) == 1' not in s:
+              block = '  FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {\n    SECTION UI = "SecParti.cfg"\n    SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg\n  }'
+              if block not in s:
+                  raise SystemExit('RAW.inc: SecParti block not found')
+              s = s.replace(block, '!if $(UKE_VENDOR_HW) == 1\n' + block + '\n!endif', 1)
+              raw.write_text(s)
+              print('patched RAW.inc: gated SecParti.cfg')
+          dsc = pathlib.Path('uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc')
+          d = dsc.read_text()
+          override = 'PlatformPeiLib|SiliciumNullPkg/Library/PlatformPeiLibNull/PlatformPeiLibNull.inf'
+          if override not in d:
+              anchor = '  MemoryMapLib|ukePkg/Library/MemoryMapLib/MemoryMapLib.inf\n'
+              if anchor not in d:
+                  raise SystemExit('uke.dsc: MemoryMapLib anchor not found')
+              dsc.write_text(d.replace(anchor, anchor + '  ' + override + '\n', 1))
+              print('patched uke.dsc: PlatformPeiLib -> PlatformPeiLibNull')
+          PY
+
+      - name: Restore the Xiaomi firmware cache (GPU, VPU, touch, Bluetooth)
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: device/.cache/firmware
+          key: uke-xiaomi-firmware-device-v1
+
+      - name: Expose A732 GPU firmware to the core checkout
+        run: |
+          if [ -d device/.cache/firmware/uke-gpu ]; then
+            mkdir -p UniXNU/.cache/firmware
+            rm -rf UniXNU/.cache/firmware/uke-gpu
+            cp -R device/.cache/firmware/uke-gpu UniXNU/.cache/firmware/uke-gpu
+          fi
+
+      - name: Tools
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if brew install dtc llvm lld cmake ninja mtools unifdef bison pkgconf blacktop/tap/ipsw; then break; fi
+            echo "::warning::brew install attempt $attempt failed; retrying"
+            brew update --quiet || true
+            sleep $((attempt * 10))
+          done
+          {
+            echo "$(brew --prefix llvm)/bin"
+            echo "$(brew --prefix lld)/bin"
+            echo "$(brew --prefix bison)/bin"
+          } >> "$GITHUB_PATH"
+
+      - name: Layout and platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          for path in ../UniXNU/unixnu UniXNU/unixnu ../device/board.toml \
+                      ../UniXNU-sm7675-common/soc.toml \
+                      ../uefi-uke/Resources/Configs/uke.toml \
+                      ../uefi-uke/Resources/DTBs/uke.dtb; do
+            [ -e "$path" ] || { echo "missing checkout path: $path"; exit 1; }
+          done || true
+          ls device/board.toml UniXNU/unixnu UniXNU-sm7675-common/soc.toml uefi-uke/Resources/Configs/uke.toml uefi-uke/Resources/DTBs/uke.dtb
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: 8 hex digits, the platform seed of THIS device (it seeds its ADT identity and must never change for this installation).' >&2
+            exit 1
+          fi
+
+      # The rollback half: the device's own stock vendor_boot_a.img (fastboot fetch
+      # on a bootloader-unlocked unit). Everything else in the pair (boot.img) is
+      # rebuilt here, and the stock image is what the AVB-signed partition table
+      # still expects.
+      - name: Fetch the device's stock vendor_boot_a.img
+        if: inputs.inputs_release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.inputs_release_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p inputs
+          if ! gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D inputs -p vendor_boot_a.img --clobber; then
+            echo "::error::no vendor_boot_a.img on release '$TAG'. Dump it from the tablet (fastbootd): fastboot fetch vendor_boot_a vendor_boot_a.img, then: gh release create '$TAG' vendor_boot_a.img --title uke inputs"
+            exit 1
+          fi
+          ls -l inputs
+          shasum -a 256 inputs/vendor_boot_a.img
+          test "$(stat -f%z inputs/vendor_boot_a.img)" = 100663296
+
+      - name: Build the Data seed (skip Setup + auto-login)
+        working-directory: UniXNU
+        env:
+          SEED_PASSWORD: ${{ secrets.UNIXNU_SEED_PASSWORD }}
+          SEED_USER: ${{ inputs.seed_user }}
+          DATA_GIB: ${{ inputs.data_gib }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SEED_PASSWORD:-}" ]; then
+            echo 'Set repository secret UNIXNU_SEED_PASSWORD: initial password for the local admin.' >&2
+            exit 1
+          fi
+          ./unixnu ipsw fetch OS -D ../device | tee /tmp/os-member.txt
+          OS=$(tail -1 /tmp/os-member.txt)
+          case "$OS" in
+            *.aea)
+              PLAIN=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$OS" | tail -1)
+              rm -f "$OS"
+              OS="$PLAIN"
+              ;;
+          esac
+          test -f "$OS"
+          echo "OS image: $OS"
+          # Official script carries the wait_for_container retry the runners need.
+          curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
+          mkdir -p build/macos-data-seed
+          sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
+            --gib "$DATA_GIB" \
+            --volume-uuid BB2462E2-040E-4F82-9C69-CACB7A872551 \
+            --skip-setup \
+            --user "${SEED_USER}:${SEED_PASSWORD}" \
+            --auto-login
+          shasum -a 256 build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
+          rm -f "$OS"
+          df -h
+
+      # Newer runner clang rejects warning names the archive recipes pass with
+      # -Werror; same idempotent shim as build-kernel-min.yml. Runner-workspace only.
+      - name: Tolerate newer clang warning names in the archive recipes
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          for root in ('UniXNU/scripts', 'device/scripts'):
+              for p in sorted(pathlib.Path(root).glob('*.py')):
+                  s = p.read_text()
+                  if "'-Wno-unused-parameter'" in s and '-Wno-unknown-warning-option' not in s:
+                      p.write_text(s.replace("'-Wno-unused-parameter'", "'-Wno-unused-parameter', '-Wno-unknown-warning-option'"))
+                      print('patched:', p)
+          p = pathlib.Path('UniXNU/scripts/build-arm-driver.py')
+          if p.is_file():
+              s = p.read_text()
+              if "kits/uke" not in s and "'-I', str(ROOT / 'kits/sheng')" in s:
+                  p.write_text(s.replace("'-I', str(ROOT / 'kits/sheng')", "'-I', str(ROOT / 'kits/uke'), '-I', str(ROOT / 'kits/sheng')", 1))
+                  print('patched kits/uke include:', p)
+          u = pathlib.Path('UniXNU/scripts/unixnu/util.py')
+          t = u.read_text()
+          if 'splitlines()[-30:]' in t:
+              u.write_text(t.replace('splitlines()[-30:]', 'splitlines()[-400:]'))
+              print('unixnu util.py: failure log tail widened to 400 lines')
+          PY
+
+      - name: Fetch locked Linux driver sources (Ath12kWifi + QcomIris)
+        working-directory: device
+        run: |
+          set -euo pipefail
+          python3 drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 drivers/QcomIris/tools/fetch-sources.py
+
+      - name: Pass 1 - bootstrap kernel (compile records + prelink candidate)
+        working-directory: UniXNU
+        env:
+          MAKEFLAGS: -k
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig bootstrap_defconfig -D ../device
+          ./unixnu build kernel --skip-prelink -D ../device
+          BS=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "UKE_BS_DIR=$BS" >> "$GITHUB_ENV"
+          test -f "$BS/kernel/kernel.macho"
+          test -f "$BS/kernel/kernel.json"
+
+      - name: Stage the bootstrap kernel as checkpoint and prelink candidate
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../device
+          ./unixnu tree -D ../device
+          OUT=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "UKE_OUT_DIR=$OUT" >> "$GITHUB_ENV"
+          for dir in "$OUT/tree/build/xnu-prelink" "$OUT/tree/build/native-prelink"; do
+            mkdir -p "$dir"
+            for name in native-owner-mobile-graphics-candidate native-owner-ufs-cpu-desktop-v9-hid-init-candidate; do
+              cp "$UKE_BS_DIR/kernel/kernel.macho" "$dir/$name.macho"
+              cp "$UKE_BS_DIR/kernel/kernel.json"  "$dir/$name.json"
+            done
+          done
+          mkdir -p "$OUT/tree/build/xnu/checkpoints/native-4k-user-abi"
+          cp "$UKE_BS_DIR/kernel/kernel.macho" "$OUT/tree/build/xnu/checkpoints/native-4k-user-abi/kernel.macho"
+
+      - name: Stage the stock uke DTB for the firmware preflight
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          OUT=$(./unixnu status --json -D ../device | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          mkdir -p "$OUT/tree/build/uke"
+          cp ../device/firmware/files/Resources/DTBs/uke.dtb "$OUT/tree/build/uke/uke.dtb"
+          ls -l "$OUT/tree/build/uke/uke.dtb"
+
+      # unixnu release takes the boot image DTB from [bootimg] dtb in board.toml
+      # (tree-relative) and ignores --dtb; the board only declares [bootimg.image].
+      - name: Declare the staged DTB and the Data-reset install entry
+        working-directory: device
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path('board.toml')
+          s = p.read_text()
+          bootimg = s.split('\n[bootimg]\n', 1)
+          if len(bootimg) == 2 and any(line.split('=', 1)[0].strip() == 'dtb' for line in bootimg[1].split('\n[', 1)[0].splitlines()):
+              print('board.toml: [bootimg] dtb already declared')
+          else:
+              anchor = '[bootimg.image]\n'
+              if anchor not in s:
+                  raise SystemExit('board.toml: [bootimg.image] anchor not found')
+              if len(bootimg) == 2:
+                  raise SystemExit('board.toml: [bootimg] exists without dtb; refusing to insert')
+              s = s.replace(anchor, '[bootimg]\ndtb = "build/uke/uke.dtb"\n\n' + anchor, 1)
+              print('board.toml: [bootimg] dtb = build/uke/uke.dtb')
+          if '[payload.install]' in s:
+              print('board.toml: [payload.install] already present')
+          else:
+              if not s.endswith('\n'):
+                  s += '\n'
+              s += ('\n[payload.install]\n'
+                    'title = "Install macOS 27.3 (reset Data)"\n'
+                    'confirm = "Reset the Data volume and boot macOS?"\n'
+                    'confirm_titles = ["Reset Data and boot (data-reset=1)"]\n'
+                    'confirm_args = ["data-reset=1"]\n')
+              print('board.toml: [payload.install] added (data-reset=1)')
+          p.write_text(s)
+          PY
+
+      # docs/BRINGUP section 2, hardware-verified stable args (256 GB unit):
+      #   -v -uketextconsole  : without it the boot resets before graphics takes over (4/4)
+      #   gpu-metal=2         : replaces the board's gpu-metal=1
+      #   bluetooth=0         : bluetooth=1 hard-hangs in BluetoothProbe::resources() (5/5)
+      #   native-ufs-mcq=0    : UFS 4.0 writes stall with MCQ on this 256 GB unit
+      # --kernel-arg entries come first and replace same-named board args (payload.py).
+      - name: Package (kernel, UEFI, payload, boot.img)
+        working-directory: device
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          scripts/package.sh --os macos-27.3-uke --uefi ../uefi-uke \
+            --data-ramdisk "$GITHUB_WORKSPACE/UniXNU/build/macos-data-seed/data.dbr" \
+            --kernel-arg=-v \
+            --kernel-arg=-uketextconsole \
+            --kernel-arg=gpu-metal=2 \
+            --kernel-arg=bluetooth=0 \
+            --kernel-arg=native-ufs-mcq=0
+
+      - name: vendor_boot from the stock image + payload ramdisk
+        if: inputs.inputs_release_tag != ''
+        run: |
+          set -euo pipefail
+          PAYLOAD=$(ls UniXNU/out/uke/*/*/payload/payload.img | head -1)
+          echo "payload: $PAYLOAD ($(stat -f%z "$PAYLOAD") bytes)"
+          mkdir -p out
+          python3 UniXNU/unixnu vendor_boot -D device \
+            --stock "$GITHUB_WORKSPACE/inputs/vendor_boot_a.img" \
+            --ramdisk "$PAYLOAD" \
+            -o "$GITHUB_WORKSPACE/out/vendor_boot.img"
+          ls -l out
+
+      - name: Report image digests
+        if: success()
+        run: |
+          {
+            echo "## uke macOS images (8+256 GB)"
+            echo
+            echo '```'
+            find UniXNU/out/uke -name boot.img -o -name payload.img -o -name package.manifest.json | while read -r f; do
+              shasum -a 256 "$f"
+            done
+            [ -f out/vendor_boot.img ] && shasum -a 256 out/vendor_boot.img
+            [ -f UniXNU/build/macos-data-seed/data.dbr.sha256 ] && cat UniXNU/build/macos-data-seed/data.dbr.sha256
+            echo '```'
+            echo
+            echo 'Flash (fastbootd, slot a): see docs/BRINGUP-MACOS27-UKE-20261219.md section 4. First boot picks the "Install macOS 27.3 (reset Data)" entry once.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-failure-logs-${{ github.run_number }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            UniXNU/out/uke/*/*/logs/**
+            UniXNU/out/uke/*/*/tree/build/**/build-report.json
+
+      - name: images
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-macos27-uke-256g
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            UniXNU/out/uke/*/*/boot/boot.img
+            UniXNU/out/uke/*/*/payload/payload.img
+            UniXNU/out/uke/*/*/kernel/kernel.macho
+            UniXNU/out/uke/*/*/package.manifest.json
+            out/vendor_boot.img
+
+      - name: Data seed
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: data-seed-uke
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            UniXNU/build/macos-data-seed/data.dbr
+            UniXNU/build/macos-data-seed/data.dbr.sha256
+
+  # The SHNGROOT root image: OS + SystemOS + App windows plus the three
+  # header-signed block hash tables (130 MiB), which the kernel reads as the
+  # "<window>.vroot" userdata objects. The tables are pure per-block SHA-256, so
+  # they are recomputed from the AEA-decrypted IPSW images and triple-checked
+  # against the committed signed headers (no owner key needed). Split into <2 GB
+  # parts on a Release: the image is ~16.4 GiB, over the artifact comfort zone.
+  userdata:
+    if: inputs.build_userdata
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Check out UniXNU
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /Applications/Xcode*.app
+          sudo rm -rf /Library/Developer/CoreSimulator /Library/Developer/Xcode/DerivedData
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator" "$HOME/Library/Developer/Xcode/DerivedData"
+          sudo rm -rf "/Applications/Android Studio.app" "$HOME/.android" /Library/Android
+          brew cleanup -s || true
+          df -h
+
+      - name: Tools
+        run: brew install blacktop/tap/ipsw
+
+      - name: Fetch IPSW disk images (OS, SystemOS, App)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../device
+          test -d out/uke/macos-27.3-uke/uke-macos/tree/scripts/policies/26C5035r
+          ./unixnu ipsw fetch OS Cryptex1,SystemOS Cryptex1,AppOS -D ../device
+          ls -lh out/ipsw/26C5035r/
+          df -h
+
+      - name: Decrypt AEA members and rebuild the root-policy block tables
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          PYTHONPATH=scripts python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, json, sys
+          from unixnu.ipsw import decrypt_aea
+          cache = Path('out/ipsw/26C5035r')
+          for name in list(cache.glob('*.aea')):
+              plain = decrypt_aea(name)
+              print('decrypted', plain)
+              name.unlink(missing_ok=True)
+          pairs = [
+              ('OS', '141-22233-021.dmg'),
+              ('SystemOS', '141-22145-021.dmg'),
+              ('App', '141-22106-021.dmg'),
+          ]
+          policy_root = Path('out/uke/macos-27.3-uke/uke-macos/tree/scripts/policies/26C5035r')
+          for name, filename in pairs:
+              img = cache / filename
+              policy = policy_root / name
+              verification = json.loads((policy / 'verification.json').read_text())
+              header = (policy / 'manifest.header.bin').read_bytes()
+              if len(header) < 160 or header[:8] != b'VROOT01':
+                  sys.exit(f'{name}: bad signed header')
+              import struct
+              image_bytes, expected_blocks = struct.unpack_from('<QQ', header, 24)
+              expected_image_sha = header[56:88].hex()
+              expected_table_sha = header[88:120].hex()
+              if img.stat().st_size != image_bytes:
+                  sys.exit(f'{name}: size {img.stat().st_size} != header {image_bytes}')
+              out = policy / 'hashes.bin'
+              image_hash = hashlib.sha256()
+              table_hash = hashlib.sha256()
+              blocks = 0
+              tmp = out.with_suffix('.tmp')
+              with img.open('rb') as src, tmp.open('wb') as dst:
+                  while True:
+                      chunk = src.read(4096)
+                      if not chunk:
+                          break
+                      if len(chunk) != 4096:
+                          sys.exit(f'{name}: image is not 4096-byte aligned')
+                      image_hash.update(chunk)
+                      digest = hashlib.sha256(chunk).digest()
+                      table_hash.update(digest)
+                      dst.write(digest)
+                      blocks += 1
+              if blocks != expected_blocks or blocks != verification['blocks_verified']:
+                  sys.exit(f'{name}: block count {blocks} != {expected_blocks}/{verification["blocks_verified"]}')
+              if image_hash.hexdigest() != verification['image_sha256'] or image_hash.hexdigest() != expected_image_sha:
+                  sys.exit(f'{name}: image sha256 mismatch')
+              if table_hash.hexdigest() != expected_table_sha:
+                  sys.exit(f'{name}: table sha256 {table_hash.hexdigest()} != header {expected_table_sha}')
+              tmp.replace(out)
+              print(f'{name}: {blocks} blocks, table {out.stat().st_size} bytes, all digests match the signed header')
+          PY
+          df -h
+
+      - name: Build userdata-root.img
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu userdata -D ../device
+          cat out/uke/macos-27.3-uke/uke-macos/userdata/userdata-root.json
+          df -h
+
+      - name: Drop IPSW inputs, split and publish to the Release
+        working-directory: UniXNU
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          UD=out/uke/macos-27.3-uke/uke-macos/userdata/userdata-root.img
+          test -s "$UD"
+          rm -f out/ipsw/26C5035r/141-22233-021.dmg out/ipsw/26C5035r/141-22145-021.dmg out/ipsw/26C5035r/141-22106-021.dmg
+          rm -rf out/feeds build
+          PYTHONPATH=scripts python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          ud = Path('out/uke/macos-27.3-uke/uke-macos/userdata/userdata-root.img')
+          report = Path('out/uke/macos-27.3-uke/uke-macos/userdata/userdata-root.json')
+          out_dir = Path('../userdata-release')
+          out_dir.mkdir(exist_ok=True)
+          sha = hashlib.sha256()
+          with ud.open('rb') as f:
+              while chunk := f.read(64 << 20):
+                  sha.update(chunk)
+          (out_dir / 'userdata-root.img.sha256').write_text(f'{sha.hexdigest()}  userdata-root.img\n')
+          (out_dir / 'userdata-root.json').write_text(report.read_text())
+          part_size = 1900 * 1000 * 1000
+          index = 0
+          out = None
+          remaining = 0
+          with ud.open('rb') as f:
+              while True:
+                  chunk = f.read(64 << 20)
+                  if not chunk:
+                      break
+                  while chunk:
+                      if out is None:
+                          path = out_dir / f'userdata-root.img.part-{index:02d}'
+                          out = path.open('wb')
+                          index += 1
+                          remaining = part_size
+                      take = min(len(chunk), remaining)
+                      out.write(chunk[:take])
+                      remaining -= take
+                      chunk = chunk[take:]
+                      if remaining == 0:
+                          out.close()
+                          out = None
+          if out is not None:
+              out.close()
+          print('parts', index)
+          PY
+          rm -f "$UD"
+          ls -lh ../userdata-release
+          df -h
+
+      - name: Publish split userdata-root to the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: uke-userdata-root
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "uke macOS 27.3 userdata-root (256 GB unit, split)" \
+              --notes "userdata-root.img (SHNGROOT: OS + SystemOS + App + root-policy tables) for Xiaomi Pad 7 (uke), 256 GB unit. Download every userdata-root.img.part-* file, concatenate them in order (Windows: copy /b userdata-root.img.part-* userdata-root.img works in cmd), verify against userdata-root.img.sha256, then fastboot -S 256M flash userdata userdata-root.img. userdata-root.json records every window and object digest."
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber userdata-release/*
