@@ -131,7 +131,15 @@ jobs:
         continue-on-error: true
         with:
           path: device/.cache/firmware
-          key: uke-xiaomi-firmware-device-v1
+          key: uke-xiaomi-firmware-UniXNU-uke-v1
+          restore-keys: uke-xiaomi-firmware-UniXNU-uke-
+
+      - name: Restore optional A732 firmware cache (fallback)
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: UniXNU/.cache/firmware/uke-gpu
+          key: uke-gpu-firmware-v1
 
       - name: Expose A732 GPU firmware to the core checkout
         run: |
