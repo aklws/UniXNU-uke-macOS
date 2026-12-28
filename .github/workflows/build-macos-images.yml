@@ -155,12 +155,12 @@ jobs:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
         run: |
           set -euo pipefail
-          for path in ../UniXNU/unixnu UniXNU/unixnu ../device/board.toml \
-                      ../UniXNU-sm7675-common/soc.toml \
-                      ../uefi-uke/Resources/Configs/uke.toml \
-                      ../uefi-uke/Resources/DTBs/uke.dtb; do
+          for path in UniXNU/unixnu device/board.toml \
+                      UniXNU-sm7675-common/soc.toml \
+                      uefi-uke/Resources/Configs/uke.toml \
+                      uefi-uke/Resources/DTBs/uke.dtb; do
             [ -e "$path" ] || { echo "missing checkout path: $path"; exit 1; }
-          done || true
+          done
           ls device/board.toml UniXNU/unixnu UniXNU-sm7675-common/soc.toml uefi-uke/Resources/Configs/uke.toml uefi-uke/Resources/DTBs/uke.dtb
           if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
             echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: 8 hex digits, the platform seed of THIS device (it seeds its ADT identity and must never change for this installation).' >&2
