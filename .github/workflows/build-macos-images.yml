@@ -54,7 +54,7 @@ env:
 
 jobs:
   images:
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 360
     steps:
       - name: Check out the device repository
@@ -424,7 +424,7 @@ jobs:
   # parts on a Release: the image is ~16.4 GiB, over the artifact comfort zone.
   userdata:
     if: inputs.build_userdata
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS, ARM64]
     timeout-minutes: 360
     steps:
       - name: Check out the device repository
