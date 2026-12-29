@@ -126,24 +126,9 @@ jobs:
           set -x
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            ca-certificates curl gnupg lsb-release software-properties-common \
-            cmake ninja-build make flex bison autoconf automake libtool \
+            clang lld llvm llvm-dev libclang-dev cmake ninja-build make flex bison autoconf automake libtool \
             pkg-config libblocksruntime-dev uuid-dev libssl-dev libxml2-dev \
             mtools device-tree-compiler unifdef tcsh python3-yaml zlib1g-dev libbz2-dev
-          # Ubuntu 24.04 clang-18 and LLVM 21 miscompile arm64e C++ member-function-pointer
-          # ptrauth casts in IOService::_Dispatch (36 discriminator mismatches -> instant FPAC
-          # trap on hardware). Install LLVM 24 (includes the LLVM 22/23 ptrauth fix).
-          CODENAME=$(lsb_release -cs)
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME} main" | sudo tee /etc/apt/sources.list.d/llvm-24.list
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            clang-24 lld-24 llvm-24 llvm-24-dev libclang-24-dev
-          for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-config; do
-            sudo ln -sf "/usr/bin/${tool}-24" "/usr/local/bin/${tool}"
-            sudo ln -sf "/usr/bin/${tool}-24" "/usr/bin/${tool}"
-          done
-          export PATH="/usr/local/bin:$PATH"
           clang --version
           ld.lld --version
           # Ubuntu 24.04 ships no libdispatch-dev apt package; build swift-corelibs-libdispatch into /usr/local
@@ -170,7 +155,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/.local/xnu-linux
-          key: xnu-linux-tc-v5-llvm24-${{ runner.os }}-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**', 'UniXNU/scripts/linux/setup-toolchain.py', 'UniXNU/scripts/linux/iig-port-darwin-target.patch') }}
+          key: xnu-linux-tc-v6-iig-pac-${{ runner.os }}-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**', 'UniXNU/scripts/linux/setup-toolchain.py', 'UniXNU/scripts/linux/iig-port-darwin-target.patch') }}
 
       - name: Bootstrap xnu-linux-toolchain (cache miss only)
         if: steps.tc-cache.outputs.cache-hit != 'true'
@@ -216,6 +201,25 @@ jobs:
           git -C "$IIG_WORK" fetch -q --depth 1 https://github.com/Nyktis/iig-port "$IIG_COMMIT"
           git -C "$IIG_WORK" checkout -q FETCH_HEAD
           patch -d "$IIG_WORK" -p1 --batch --forward -i "$GITHUB_WORKSPACE/UniXNU/scripts/linux/iig-port-darwin-target.patch"
+          # Patch iig.cpp so KERNEL builds use OSMemberFunctionCast (_ptmf2ptf + PAC re-sign)
+          # instead of a raw union bit-cast when __builtin_load_member_function_pointer is absent.
+          # Without this, IOService::_Dispatch hits 36 arm64e FPAC discriminator mismatches at boot.
+          python3 - "$IIG_WORK/iig.cpp" <<'PY'
+          import pathlib, sys
+          p = pathlib.Path(sys.argv[1])
+          s = p.read_text()
+          if '#elif defined(KERNEL)' not in s:
+              old = '<< "#else\\n"\n\t    << "#define SimpleMemberFunctionCast(cfnty, self, func) ({ union { typeof(func) memfun; cfnty cfun; } pair; pair.memfun = func; pair.cfun; })\\n"'
+              new = (
+                  '<< "#elif defined(KERNEL)\\n"\n'
+                  '\t    << "#define SimpleMemberFunctionCast(cfnty, self, func) OSMemberFunctionCast(cfnty, &(self), func)\\n"\n'
+                  '\t    << "#else\\n"\n'
+                  '\t    << "#define SimpleMemberFunctionCast(cfnty, self, func) ({ union { typeof(func) memfun; cfnty cfun; } pair; pair.memfun = func; pair.cfun; })\\n"'
+              )
+              assert old in s, 'SimpleMemberFunctionCast #else block not found in iig.cpp'
+              p.write_text(s.replace(old, new, 1))
+              print('Patched iig.cpp with KERNEL OSMemberFunctionCast PAC re-sign fallback')
+          PY
           LLVM_CONFIG=$(command -v llvm-config || true)
           if [ -z "$LLVM_CONFIG" ]; then
             for v in 21 20 19 18; do
