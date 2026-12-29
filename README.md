@@ -1,8 +1,12 @@
 # UniXNU-uke-macOS
 
-> **Primary Recommended Target: Native 16 KiB Pages (`exp16k-r81b`, 2026-12-26)** — Bare-metal native **macOS 27.3 ("Golden Gate", `26C5035r`)** on **Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm SM7675 / Snapdragon 7+ Gen 3, Adreno 732, 8 GiB RAM)** via UEFI & [UniXNU](https://github.com/UniXNU/UniXNU). **Not an emulator or remote desktop** — macOS boots and runs natively on the Snapdragon silicon with **16 KiB ARM64 pages (`hw.pagesize = 16384`)**.
+> **Primary Recommended Target: Native 16 KiB Pages (2026-12-28)** — Bare-metal native **macOS 27.3 ("Golden Gate", `26C5035r`)** on **Xiaomi Pad 7 / POCO Pad X1 (`uke`, Qualcomm SM7675 / Snapdragon 7+ Gen 3, Adreno 732, 8 GB & 12 GB RAM SKUs)** via UEFI & [UniXNU](https://github.com/UniXNU/UniXNU). **Not an emulator or remote desktop** — macOS boots and runs natively on Snapdragon silicon with **16 KiB ARM64 pages (`hw.pagesize = 16384`)**.
+>
+> Companion Updater: [**UniXNU-Updater**](https://github.com/TongHuaQWQ/UniXNU-Updater) (free & open-source, 8G/12G auto-detect, personal Fork CI builds & rollback) · AI Coding Assistant Guide: [**AGENTS.md**](AGENTS.md)
+>
+> **Special Thanks:** Deep thanks to [**@Allenwdk**](https://github.com/Allenwdk) for pioneering and maintaining [`Allenwdk/UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke), [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common), and [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke), as well as the upstream [**UniXNU**](https://github.com/UniXNU/UniXNU) project.
 
-[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [UniXNU Official Building Guide](https://unixnu.com/building) · [Device Repository Spec](https://unixnu.com/porting/device-repository)
+[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [AI Agent Guide (AGENTS.md)](AGENTS.md) · [UniXNU Official Building Guide](https://unixnu.com/building) · [Device Repository Spec](https://unixnu.com/porting/device-repository)
 
 > [!IMPORTANT]
 > **No Proprietary Assets Distributed:** This repository contains **only** board configuration, device trees, open-source drivers/probes, build scripts, and patches. Apple IPSW / KDK / trust cache / Data seed and Qualcomm signed firmware binaries (`gen71100`, modem, ADSP, WCN6750, sensors) must be supplied locally from your own device/Apple downloads and are never committed to any repository.
@@ -24,86 +28,81 @@
 
 ---
 
-## 2. Build & Flash Guide (UniXNU Official Format-2 Workflow)
+## 2. Build & Packaging Guide (GitHub CI / AI Agent / Local Build)
 
-Follows the official [UniXNU Building Guide](https://unixnu.com/building). Native **16 KiB (`exp16k`)** is the primary target.
+This repository decouples the **16 KiB XNU kernel** and **`NativeAdrenoMetalV2` GPU plugin** into independent workflows so either can be built or updated without rebuilding the other.
 
-### 2.1 Prerequisites
+### 2.1 Option A: GitHub Actions Cloud Build (Recommended, No Local Mac Required)
 
-1. **Host OS**: macOS (Apple Silicon recommended, Xcode CLT installed) or Linux with the UniXNU cross-toolchain (`scripts/linux/setup-toolchain.py`; note `seed-data-grow` / `hdiutil` steps require macOS).
-2. **Unlocked Xiaomi Pad 7 / POCO Pad X1 (`uke`)** with a **full partition backup** (especially stock `boot_a.img` and `vendor_boot_a.img` for recovery).
-3. **Local Private Inputs** (configured in ignored `UniXNU/unixnu.local.toml` and `UniXNU-uke-macOS/local.toml`, never committed):
-   - Apple macOS 27.3 (`26C5035r`) IPSW / decompressed `kernelcache` & stock trust cache
-   - Owner Data seed & device `unique-chip-id`
-   - Extracted stock `uke` firmware per `proprietary-files.txt` (`gen71100` GPU/GMU, `vpu30_2v.mbn`, ADSP, WCN6750, BT, sensors)
+Fork this repository and enable **Actions** to build both components on GitHub's free macOS ARM64 runners:
 
-### 2.2 Clone Repositories
+1. **Build Native 16 KiB Kernel** (Actions → **`build-uke-kernel-min`** → Run workflow):
+   - `defconfig`: **`uke-macos_defconfig`**
+   - `core_repository`: `TongHuaQWQ/UniXNU` · `core_ref`: `macos`
+   - `skip_prelink`: `false`
+   - `ram_sku`: `auto` / `8g` / `12g` all build the **same universal 16K kernel** (8 GB primary, 12 GB auto-compatible via DarwinBoot `window auto` + low-bank `outside` adoption + runtime `max_mem` compressor 2.5/4.0 GiB & swap 60%/75% scaling; note: maintainer only has an 8 GB unit, 12 GB requires the 12G-capable unified 16K UEFI and welcomes community hardware reports)
+   - Downloads artifact **`uke-kernel-min`** (`kernel.macho`, `native.macho`, `kernel.json`, `fileset-reference`).
+2. **Build `NativeAdrenoMetalV2` GPU Plugin** (Actions → **`build-nativemetal-v2`** → Run workflow):
+   - Leave inputs blank to build the `feeds.toml`-pinned **`TongHuaQWQ/NativeMetal@cb282cf`** (Adreno 732 v3 HW-VSC) + pinned Mesa `85fda3b36405`.
+   - Downloads artifact **`uke-nativemetal-v2`** (`NativeAdrenoMetalV2.bundle` + SHA-256) in a few minutes without rebuilding XNU.
+3. **On-Device Updates & Rollback**:
+   - Use the free open-source companion app [**UniXNU-Updater**](https://github.com/TongHuaQWQ/UniXNU-Updater) (auto-detects 8 GB/12 GB via `hw.memsize`, syncs your Fork, dispatches CI builds, and handles 6-thread resumable downloads & rollback).
+
+---
+
+### 2.2 Option B: Build with an AI Agent (Antigravity / Claude Code / Codex / Cursor)
+
+This repo ships a comprehensive agent handbook in [**AGENTS.md**](AGENTS.md) covering repository layout, GitHub CI dispatch, local macOS/Linux builds, validation scripts, and Apple `ld64` / Mesa pitfalls. Point your AI assistant at this repo and prompt:
+
+> Read `AGENTS.md`, `board.toml`, `feeds.toml`, and `proprietary-files.txt` first, then help me build the native 16K macOS 27.3 kernel and `NativeAdrenoMetalV2` for Xiaomi Pad 7 (`uke`) via GitHub Actions CI or local build (never commit any proprietary firmware or secrets).
+
+---
+
+### 2.3 Option C: Local Build (macOS / Linux)
+
+Follows the official [UniXNU Building Guide](https://unixnu.com/building).
+
+#### Prerequisites & Sibling Checkouts
 
 ```sh
 mkdir -p ~/unixnu-work && cd ~/unixnu-work
-
-# 1. UniXNU core build system
-git clone https://github.com/UniXNU/UniXNU.git
-
-# 2. This device repository (Primary Native 16K macOS for uke)
+git clone -b macos https://github.com/TongHuaQWQ/UniXNU.git
 git clone https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
-
-# 3. UEFI firmware (Mu-Silicium uke + 32 MiB-aligned DarwinBoot for 16K)
+git clone https://github.com/Allenwdk/UniXNU-sm7675-common.git
 git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
 ```
 
-### 2.3 Extract Device Firmware & Prepare Apple Inputs
+1. Extract stock `uke` firmware per [`proprietary-files.txt`](proprietary-files.txt) into `UniXNU-uke-macOS/.cache/firmware/` (and copy `uke-gpu/` to `UniXNU/.cache/firmware/uke-gpu`).
+2. Fetch locked Linux driver sources (`Ath12kWifi` & `QcomIris`):
+   ```sh
+   cd ~/unixnu-work/UniXNU-uke-macOS
+   python3 drivers/Ath12kWifi/tools/fetch-sources.py
+   python3 drivers/QcomIris/tools/fetch-sources.py
+   ```
+3. Build the 16 KiB XNU kernel & prelink:
+   ```sh
+   cd ~/unixnu-work/UniXNU
+   cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
+   ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread \
+                  corecrypto-2023 IOStorageFamily -D ../UniXNU-uke-macOS
+   ./unixnu ipsw fetch -D ../UniXNU-uke-macOS
+   ./unixnu defconfig bootstrap_defconfig -D ../UniXNU-uke-macOS
+   ./unixnu build kernel --skip-prelink -D ../UniXNU-uke-macOS
+   ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke-macOS
+   ./unixnu tree -D ../UniXNU-uke-macOS
+   ./unixnu build kernel -D ../UniXNU-uke-macOS
+   ```
+4. Build `NativeAdrenoMetalV2.bundle` independently on macOS:
+   ```sh
+   python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
+     --source /path/to/NativeMetal \
+     --mesa /path/to/mesa \
+     --mesa-build /tmp/build-mesa \
+     --output /tmp/out-nmv2
+   ```
+   > `NativeAdrenoMetalV2` is a userspace bundle, **not** linked into XNU. Under native AMFI, updating it only requires repacking `gpuaddon` + appending its CDHash to `owner-trust.bundle` inside `vendor_boot`.
 
-All proprietary files stay local under `.cache/firmware/` (gitignored) and are verified by SHA-256 against [`proprietary-files.txt`](proprietary-files.txt):
-
-1. **Extract Qualcomm / Board Firmware from Your `uke` Stock ROM or Backup**:
-   - Pull `boot_a.img`, `vendor_boot_a.img`, `vendor_a.img`, `odm_a.img`, `modem_a.img`, `bluetooth_a.img`, and `dsp_a.img` from your own tablet (via TWRP / root `adb`) or an official Xiaomi Pad 7 (`uke`) Fastboot ROM (`payload-dumper-go` / `7z` / `mount -o loop` / `fsck.erofs --extract`).
-   - Place the required blobs per [`proprietary-files.txt`](proprietary-files.txt) (GPU triplet `gen71100_gmu.bin` / `gen71100_sqe.fw` / `gen71100_zap.mbn` from `/vendor/firmware` & `/odm/firmware`, Novatek touch firmware `novatek_nt36532_o82_fw_{csot,tm}.bin`, Iris VPU `vpu30_2v.mbn`, WCN6750 Wi-Fi, BT `msbtfw12.*`/`msnv12.bin`, and `/vendor/etc/sensors/config` + `/odm/etc/sensors/config`), or run UniXNU's `scripts/extract-files.py`.
-2. **Prepare Apple macOS 27.3 (`26C5035r`) Inputs**:
-   - Follow the [UniXNU Official Building Guide](https://unixnu.com/building) to obtain the matching IPSW, extract the decompressed `kernelcache` & `static-trustcache.bin`, prepare your owner Data seed on a macOS host, and record your board's `unique-chip-id`.
-3. **Using an AI Coding Assistant (Agent) to Set Up**:
-   - If you use an AI assistant (Claude Code, Codex, Cursor, Antigravity, etc.) to assist with extraction and building, ask it to read `AGENTS.md`, `proprietary-files.txt`, `board.toml`, `local.toml.example`, and [unixnu.com/building](https://unixnu.com/building) first. It can automate extracting blobs from your local stock ROM/backup, verify every SHA-256 against `proprietary-files.txt`, and populate your local `local.toml` — while keeping all proprietary binaries strictly outside Git.
-
-### 2.4 Configure & Fetch Feeds
-
-```sh
-cd ~/unixnu-work/UniXNU
-
-# Copy and fill machine-local paths (IPSW, trust cache, firmware, unique-chip-id)
-cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
-# Edit ../UniXNU-uke-macOS/local.toml with your local paths
-
-# Fetch pinned SoC & driver feeds declared in feeds.toml
-./unixnu fetch -D ../UniXNU-uke-macOS
-```
-
-### 2.5 Build Kernel, Payload & `vendor_boot`
-
-```sh
-cd ~/unixnu-work/UniXNU
-
-# 1. Build 16 KiB XNU kernel & board driver archives
-./unixnu build kernel -D ../UniXNU-uke-macOS
-
-# 2. Prelink kernelcache, build ADT & pack 80 MiB FAT payload
-./unixnu build payload -D ../UniXNU-uke-macOS \
-  --kernel-arg gpu-metal=2 \
-  --kernel-arg dpu-ubwc=2 \
-  --kernel-arg acm=3 \
-  --kernel-arg sep=3 \
-  --kernel-arg gunyah-probe=1 \
-  --kernel-arg gunyah-cma-mb=2048
-
-# 3. Wrap payload into vendor_boot.img (must stay <= 96 MiB)
-./unixnu vendor_boot -D ../UniXNU-uke-macOS \
-  --stock /path/to/stock/vendor_boot_a.img \
-  --ramdisk out/uke/macos-27.3-uke/uke-macos/payload/payload.img \
-  -o out/vendor_boot-uke-16k.img
-```
-
-> **NativeMetal A732 v2 Frontend**: Build from [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) branch `feat/uke-a732-v2-perf` (`211c5f8`), sign with 4 KiB CodeDirectory, append its CDHash into your local trust cache, and pack into `gpuaddon` before running `build payload`.
-
-### 2.6 Build Paired UEFI `boot.img` (32 MiB-Aligned for 16K)
+### 2.4 Build Paired UEFI `boot.img` (32 MiB-Aligned for 16K)
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -211,3 +210,10 @@ sysctl hw.pagesize hw.memsize \
 | **Metal Frontend** | [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) (fork of [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)) | `feat/uke-a732-v2-perf` (`211c5f8`) — Adreno 732 v2 specialization (Metal `10,516`) |
 | **Bootloader** | [`TongHuaQWQ/DarwinBoot`](https://github.com/TongHuaQWQ/DarwinBoot) (fork of [`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot)) | `r16-uke` — `.lzma` loader + 32 MiB 16K alignment |
 | **SoC** | [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) | SM7675 shared SoC platform layer |
+
+---
+
+## 5. Acknowledgements
+
+- Special thanks to [**@Allenwdk**](https://github.com/Allenwdk) for creating and maintaining [`UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke), [`UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common), and [`uefi-uke`](https://github.com/Allenwdk/uefi-uke), which laid the essential foundation for Xiaomi Pad 7 (`uke`, SM7675) board support, shared SoC bring-up, drivers, and 12 GB platform reference.
+- Thanks to the upstream [**UniXNU**](https://github.com/UniXNU/UniXNU) maintainers and community contributors for the core ARM64 XNU build framework, graphics/display/storage drivers, and toolchain ecosystem.

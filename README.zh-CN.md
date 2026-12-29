@@ -1,8 +1,12 @@
 # UniXNU-uke-macOS（小米平板 7 / POCO Pad X1 · `uke`, SM7675）
 
-> **当前主推版本：原生 16 KiB 页内核（`exp16k-r81b`，2026-12-26）** —— 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 在 **Xiaomi Pad 7 / POCO Pad X1（`uke`，骁龙 7+ Gen 3 / SM7675，Adreno 732，8 GiB RAM）** 上通过 UEFI **裸机原生运行 macOS 27.3（`26C5035r`）**。**非模拟器、非远程桌面**，全部主力特性与性能突破均基于 **原生 16 KiB ARM64 页（`hw.pagesize = 16384`）**，4 KiB 仅保留作兼容参考。
+> **当前主推版本：原生 16 KiB 页内核（2026-12-28）** —— 基于 [UniXNU](https://github.com/UniXNU/UniXNU) 在 **Xiaomi Pad 7 / POCO Pad X1（`uke`，骁龙 7+ Gen 3 / SM7675，Adreno 732，支持 8 GB & 12 GB 内存版本）** 上通过 UEFI **裸机原生运行 macOS 27.3（`26C5035r`）**。**非模拟器、非远程桌面**，全部主力特性与性能突破均基于 **原生 16 KiB ARM64 页（`hw.pagesize = 16384`）**。
+>
+> 配套图形化更新器：[**UniXNU-Updater**](https://github.com/TongHuaQWQ/UniXNU-Updater)（免费开源，支持 8G/12G 自动识别、个人 Fork 云构建与历史回退）｜AI 助手必读指南：[**AGENTS.md**](AGENTS.md)
+>
+> **特别致谢**：衷心感谢 [**@Allenwdk**](https://github.com/Allenwdk) 在 [`Allenwdk/UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke)、[`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) 与 [`Allenwdk/uefi-uke`](https://github.com/Allenwdk/uefi-uke) 上的开创性工作与持续开源贡献，以及 [**UniXNU**](https://github.com/UniXNU/UniXNU) 上游团队的底层架构支撑。
 
-[English (README.md)](README.md) · [UniXNU 官方构建文档](https://unixnu.com/zh/building) · [设备仓规范](https://unixnu.com/zh/porting/device-repository)
+[English (README.md)](README.md) · [AI Agent 指南 (AGENTS.md)](AGENTS.md) · [UniXNU 官方构建文档](https://unixnu.com/zh/building) · [设备仓规范](https://unixnu.com/zh/porting/device-repository)
 
 > [!IMPORTANT]
 > **不分发任何私有二进制资产**：本仓库仅包含开源板级配置、设备树、驱动/探针代码、构建脚本与补丁。Apple IPSW / KDK / trust cache / Data seed 以及高通签名固件（`gen71100`、modem、ADSP、WCN6750、蓝牙、传感器配置）必须由用户自行从设备或官方渠道本地提取，绝不提交至仓库。
@@ -25,85 +29,103 @@
 
 ---
 
-## 2. 编译与刷写教程（基于 UniXNU 官方 Format-2 流程）
+## 2. 出包与编译教程（云端 CI / AI Agent / 本地编译）
 
-以 [UniXNU 官方构建指南](https://unixnu.com/zh/building) 为准，主推构建 **原生 16 KiB (`exp16k`)** 镜像。
+本仓库采用**内核与 GPU 驱动解耦**的双工作流架构，支持三种出包方式：
 
-### 2.1 环境与前提准备
+### 2.1 方式一：GitHub Actions 云端编译（推荐，无需本地 Mac）
 
-1. **宿主机**：macOS（推荐 Apple Silicon，已装 Xcode CLT）或 Linux（配合 UniXNU 交叉工具链 `scripts/linux/setup-toolchain.py`；首次生成/扩容根镜像 `seed-data-grow` 需在 macOS 上使用 `hdiutil`）。
+无需配置本地 Xcode 或交叉工具链，Fork 本仓库即可使用免费 GitHub macOS 编译机产出与主线一致的 **原生 16 KiB 内核** 与 **`NativeAdrenoMetalV2` v3（`cb282cf`）GPU 插件**：
+
+1. **Fork 本仓库**到你自己的 GitHub 账号下，并在你的 Fork 仓库中启用 **Actions**。
+2. **编译原生 16 KiB 内核**（Actions → **`build-uke-kernel-min`** → Run workflow）：
+   - `defconfig`：选择 **`uke-macos_defconfig`**
+   - `core_repository`：`TongHuaQWQ/UniXNU` ｜ `core_ref`：`macos`
+   - `skip_prelink`：`false`
+   - `ram_sku`：`auto` / `8g` / `12g` 均产出**同一份 8 GB 为主、自适应兼容 12 GB 的通用 16K 内核**（DarwinBoot `window auto` 自动扩高窗 + 低 Bank `outside` 纳管 + XNU 按 `max_mem` 运行时自动切换 2.5 GiB/4.0 GiB 压缩池与 60%/75% Swap 水位；注：维护者仅持有 8 GB 真机，12 GB 需搭配支持 12G 自动探测的统一 16K UEFI 并欢迎社区实机反馈）。
+   - 完成后在 Artifacts 下载 **`uke-kernel-min`**（内含 `kernel.macho`、`native.macho`、`kernel.json`、`fileset-reference`）。
+3. **独立编译 GPU 插件**（Actions → **`build-nativemetal-v2`** → Run workflow）：
+   - 留空参数即自动按 `feeds.toml` 锁定编译 **`TongHuaQWQ/NativeMetal@cb282cf`**（Adreno 732 v3 HW-VSC 解锁版）+ pinned Mesa `85fda3b36405`。
+   - 几分钟即可在 Artifacts 下载 **`uke-nativemetal-v2`**（`NativeAdrenoMetalV2.bundle` + SHA-256），**后续仅升级 GPU 驱动时无需重编内核**。
+4. **设备端更新与组装**：
+   - 推荐配合免费开源更新器 [**UniXNU-Updater**](https://github.com/TongHuaQWQ/UniXNU-Updater)（支持 `hw.memsize` 自动识别 8G/12G、自动同步个人 Fork 并触发上述 CI、6 线程断点续传与历史回退）。
+
+---
+
+### 2.2 方式二：使用 AI Agent 一键辅助出包（Antigravity / Claude Code / Codex / Cursor）
+
+本仓库已内置面向 AI Agent 的完整工程指南 [**AGENTS.md**](AGENTS.md)（包含架构图、CI/本地完整构建命令、校验脚本与 Apple `ld64` / Mesa 排坑手册）。克隆本仓库后，直接对你的 AI Agent 说：
+
+> 请先阅读本仓库的 `AGENTS.md`、`board.toml`、`feeds.toml` 和 `proprietary-files.txt`，然后帮我选择【GitHub Actions 云端编译】或【本地编译】完成小米平板 7 (`uke`) 原生 16K macOS 27.3 的内核与 `NativeAdrenoMetalV2` 出包（注意不要向 Git 提交任何私有固件或密钥）。
+
+---
+
+### 2.3 方式三：本地编译（macOS / Linux）
+
+以 [UniXNU 官方构建指南](https://unixnu.com/zh/building) 为准，主推构建 **原生 16 KiB** 镜像。
+
+#### 环境与前提准备
+
+1. **宿主机**：macOS（推荐 Apple Silicon，已装 Xcode CLT + `brew install cmake ninja unifdef llvm mtools dtc`）或 Linux（配合 UniXNU 交叉工具链 `scripts/linux/setup-toolchain.py`；首次生成/扩容根镜像 `seed-data-grow` 需在 macOS 上使用 `hdiutil`）。
 2. **已解 BL 锁的小米平板 7 / POCO Pad X1 (`uke`)**，并**提前完整备份原厂分区**（至少保留原厂 `boot_a.img` 与 `vendor_boot_a.img` 用于救砖与回退 Android）。
 3. **本机私有输入**（写入 `.gitignore` 忽略的 `UniXNU/unixnu.local.toml` 和 `UniXNU-uke-macOS/local.toml`）：
    - macOS 27.3 (`26C5035r`) IPSW / 解压后的 `kernelcache` 与系统 trust cache
    - 本机 Data seed 与 `unique-chip-id`
    - 按 `proprietary-files.txt` 从本机原厂分区提取的高通固件（`gen71100` GPU/GMU、`vpu30_2v.mbn`、ADSP、WCN6750、蓝牙、传感器配置）
 
-### 2.2 拉取仓库
+#### 拉取仓库（同级目录结构）
 
 ```sh
 mkdir -p ~/unixnu-work && cd ~/unixnu-work
 
-# 1. UniXNU 核心构建框架
-git clone https://github.com/UniXNU/UniXNU.git
+# 1. UniXNU 核心构建框架（含 macos-27.3-uke profile）
+git clone -b macos https://github.com/TongHuaQWQ/UniXNU.git
 
 # 2. 本设备仓（uke 原生 16K macOS 27.3 主推仓）
 git clone https://github.com/TongHuaQWQ/UniXNU-uke-macOS.git
 
-# 3. UEFI 固件仓（Mu-Silicium uke + 16K 所需的 32 MiB 对齐 DarwinBoot）
+# 3. SM7675 共享 SoC 层（feeds.toml 同级目录）
+git clone https://github.com/Allenwdk/UniXNU-sm7675-common.git
+
+# 4. UEFI 固件仓（Mu-Silicium uke + 16K 所需的 32 MiB 对齐 DarwinBoot）
 git clone -b uke https://github.com/TongHuaQWQ/uefi-uke.git
 ```
 
-### 2.3 提取设备固件与准备 Apple 系统输入
+#### 提取固件、拉取驱动源码与本地编译
 
-所有私有文件均保存在本地被 `.gitignore` 忽略的目录（如 `.cache/firmware/`），并按 [`proprietary-files.txt`](proprietary-files.txt) 中的 SHA-256 清单校验：
+1. 按 [`proprietary-files.txt`](proprietary-files.txt) 将本机固件放入 `UniXNU-uke-macOS/.cache/firmware/`（并将 GPU 固件拷贝到 `UniXNU/.cache/firmware/uke-gpu`）。
+2. 拉取锁定的开源 Linux 驱动源码（Wi-Fi & VPU）：
+   ```sh
+   cd ~/unixnu-work/UniXNU-uke-macOS
+   python3 drivers/Ath12kWifi/tools/fetch-sources.py
+   python3 drivers/QcomIris/tools/fetch-sources.py
+   ```
+3. 编译 16K 内核、打包 Payload 与 `vendor_boot`：
+   ```sh
+   cd ~/unixnu-work/UniXNU
+   cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
+   ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread \
+                  corecrypto-2023 IOStorageFamily -D ../UniXNU-uke-macOS
+   ./unixnu ipsw fetch -D ../UniXNU-uke-macOS
 
-1. **从本机原厂分区备份或小米官方线刷包提取高通 / 板级固件**：
-   - 从你自己的小米平板 7 (`uke`) 备份（TWRP / root `adb`）或官方 Fastboot 线刷包中解出 `boot_a.img`、`vendor_boot_a.img`、`vendor_a.img`、`odm_a.img`、`modem_a.img`、`bluetooth_a.img`、`dsp_a.img`（可用 `payload-dumper-go`、`7z`、`mount -o loop` 或 `fsck.erofs --extract` 解包）。
-   - 对照 [`proprietary-files.txt`](proprietary-files.txt) 放置固件（`/vendor/firmware` 与 `/odm/firmware` 下的 GPU 三件套 `gen71100_gmu.bin` / `gen71100_sqe.fw` / `gen71100_zap.mbn`、触控固件 `novatek_nt36532_o82_fw_{csot,tm}.bin`、Iris VPU `vpu30_2v.mbn`、WCN6750 Wi-Fi、蓝牙 `msbtfw12.*`/`msnv12.bin` 以及 `/vendor/etc/sensors/config` + `/odm/etc/sensors/config`），或使用 UniXNU 自带的 `scripts/extract-files.py`。
-2. **准备 Apple macOS 27.3 (`26C5035r`) 输入**：
-   - 按 [UniXNU 官方构建指南](https://unixnu.com/zh/building) 获取对应版本的官方 IPSW，解出解压后的 `kernelcache` 与 `static-trustcache.bin`，在 macOS 宿主机生成 Data seed 并记录本机 `unique-chip-id`。
-3. **配合 AI 编程助手（Agent）快速搭建**：
-   - 如果你使用 AI 助手（Claude Code、Codex、Cursor、Antigravity 等）辅助编译，可直接让 AI 先阅读本仓的 `AGENTS.md`、`proprietary-files.txt`、`board.toml`、`local.toml.example` 以及 [UniXNU 官方构建文档](https://unixnu.com/zh/building)，再指向你本地的原厂线刷包/备份目录，让 AI 自动完成固件解包、SHA-256 核验与 `local.toml` 路径填写（切勿让 AI 将任何私有二进制提交进 Git）。
+   # Pass 1 引导编译记录 + Pass 2 全量 16K 内核与 Prelink
+   ./unixnu defconfig bootstrap_defconfig -D ../UniXNU-uke-macOS
+   ./unixnu build kernel --skip-prelink -D ../UniXNU-uke-macOS
+   ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke-macOS
+   ./unixnu tree -D ../UniXNU-uke-macOS
+   ./unixnu build kernel -D ../UniXNU-uke-macOS
+   ```
+4. 本地独立编译 `NativeAdrenoMetalV2.bundle`（macOS 宿主机）：
+   ```sh
+   python3 ~/unixnu-work/UniXNU-uke-macOS/scripts/build-nativemetal-v2.py \
+     --source /path/to/NativeMetal \
+     --mesa /path/to/mesa \
+     --mesa-build /tmp/build-mesa \
+     --output /tmp/out-nmv2
+   ```
+   > `NativeAdrenoMetalV2` 是纯用户态插件，**无需合入 XNU 内核**。在开启原生 AMFI 的系统上更新它只需将其重新打入 `gpuaddon` 并把新 CDHash 写入 `owner-trust.bundle` 后重打包 `vendor_boot` 即可。
 
-### 2.4 配置本机路径与拉取 Feeds
-
-```sh
-cd ~/unixnu-work/UniXNU
-
-# 复制本机覆盖模板并填入你的 IPSW、trust cache、固件与 unique-chip-id 路径
-cp ../UniXNU-uke-macOS/local.toml.example ../UniXNU-uke-macOS/local.toml
-
-# 按 feeds.toml 拉取锁定的 SoC 与驱动源码
-./unixnu fetch -D ../UniXNU-uke-macOS
-```
-
-### 2.5 编译内核、打包 Payload 与 `vendor_boot`
-
-```sh
-cd ~/unixnu-work/UniXNU
-
-# 1. 编译 16 KiB XNU 内核与板级驱动归档
-./unixnu build kernel -D ../UniXNU-uke-macOS
-
-# 2. Prelink 内核、生成 ADT 并打包 80 MiB FAT payload
-./unixnu build payload -D ../UniXNU-uke-macOS \
-  --kernel-arg gpu-metal=2 \
-  --kernel-arg dpu-ubwc=2 \
-  --kernel-arg acm=3 \
-  --kernel-arg sep=3 \
-  --kernel-arg gunyah-probe=1 \
-  --kernel-arg gunyah-cma-mb=2048
-
-# 3. 封装为可刷写的 vendor_boot.img（体积须 <= 96 MiB）
-./unixnu vendor_boot -D ../UniXNU-uke-macOS \
-  --stock /path/to/stock/vendor_boot_a.img \
-  --ramdisk out/uke/macos-27.3-uke/uke-macos/payload/payload.img \
-  -o out/vendor_boot-uke-16k.img
-```
-
-> **NativeMetal A732 二期特化前端**：可从 [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal) 的 `feat/uke-a732-v2-perf`（`211c5f8`）分支编译，按 4 KiB CodeDirectory 签名后将其 CDHash 追加进本地 trust cache 并打入 `gpuaddon`，再执行 `build payload`。
-
-### 2.6 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
+### 2.4 编译配套 UEFI `boot.img`（16K 32 MiB 对齐）
 
 ```sh
 cd ~/unixnu-work/UniXNU
@@ -188,6 +210,14 @@ sysctl hw.pagesize hw.memsize \
        vm.swapusage vm.swapin_iotier_boost
 ```
 
+### 3.5 安装 `UniXNU-Updater` 与可选 `UniXNU/AppleAuthStore`（含必需内核补丁）
+
+- **无线更新器（推荐）**：从 [`TongHuaQWQ/UniXNU-Updater`](https://github.com/TongHuaQWQ/UniXNU-Updater) 安装 `/Applications/UniXNU Updater.app`，支持 Linux 免排队（`build-kernel-linux.yml`）/ macOS 双引擎云构建、独立更新 `NativeAdrenoMetalV2`（`build-nativemetal-v2.yml`），并通过 `/Library/Application Support/UniXNUUpdater/trust-registry.json` 持久化所有 16K CDHash，避免升级内核时冲掉用户态签名。
+- **`UniXNU/AppleAuthStore`（可选 Apple ID / iCloud / App Store / APNs 兼容栈）**：
+  1. 在 GitHub Actions 运行 **`build-apple-auth-store.yml`**，产出 `uke-apple-auth-store`（含 `libunixnu_apple_auth_store.dylib`、`unixnu-anisetted`、`manifest.json` 16K CDHash 与 `patches/xnu/`）；
+  2. **必需内核补丁**：若启用 dylib 注入，请先在内核构建前幂等合入产物自带的 `patches/xnu/apple-auth-store-inject.patch` 与 `patches/xnu/csops-entitlements-teamid.patch`；
+  3. **用户态安装与互斥**：先卸载旧版 `libuke_appleid.dylib` / `redwood_anisetted`，再将新版二进制与 `LaunchDaemon` 装到持久化 Data 卷（安装前先 `launchctl bootout` 再 `bootstrap`），并将 `manifest.json` 中的 16K CDHash 写入 `trust-registry.json` 随 `vendor_boot` 同步进 `kernel.macho.trustcache`。
+
 ---
 
 ## 4. 相关仓库
@@ -200,3 +230,10 @@ sysctl hw.pagesize hw.memsize \
 | **Metal 图形前端** | [`TongHuaQWQ/NativeMetal`](https://github.com/TongHuaQWQ/NativeMetal)（fork 自 [`UniXNU/NativeMetal`](https://github.com/UniXNU/NativeMetal)） | `feat/uke-a732-v2-perf`（`211c5f8`）— Adreno 732 二期特化（Metal `10,516`） |
 | **引导器** | [`TongHuaQWQ/DarwinBoot`](https://github.com/TongHuaQWQ/DarwinBoot)（fork 自 [`UniXNU/DarwinBoot`](https://github.com/UniXNU/DarwinBoot)） | `r16-uke` — `.lzma` 加载器 + 16K 32 MiB 对齐 |
 | **共享 SoC 层** | [`Allenwdk/UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) | SM7675 共享 SoC 平台层 |
+
+---
+
+## 5. 致谢
+
+- 特别感谢 [**@Allenwdk**](https://github.com/Allenwdk) 维护与开源 [`UniXNU-uke`](https://github.com/Allenwdk/UniXNU-uke)、[`UniXNU-sm7675-common`](https://github.com/Allenwdk/UniXNU-sm7675-common) 及 [`uefi-uke`](https://github.com/Allenwdk/uefi-uke)，为小米平板 7 (`uke`, SM7675) 的设备仓基座、共享 SoC 层、驱动适配与 12 GB 平台参考奠定了关键基础。
+- 感谢 [**UniXNU**](https://github.com/UniXNU/UniXNU) 上游项目与社区贡献者提供的 XNU ARM64 移植框架、图形/显示/存储驱动与工具链生态。
