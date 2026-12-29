@@ -370,13 +370,17 @@ jobs:
           cp -f "$XNU_WORK/osfmk/atm/atm_internal.h" "$FAKEROOT/usr/local/include/atm/atm_internal.h"
           cp -f "$PREFIX/lib/libcc_kext_arm64e.a" "$FAKEROOT/usr/local/lib/kernel/libcc_kext.a"
 
-          # Pass 1 bootstrap (compile records + link.filelist)
+          # Pass 1 bootstrap (compile records + link.filelist). The baseline script
+          # still runs a full link at the end even with XNU_BOOTSTRAP=1, which fails
+          # here because the board archives built below do not exist yet; that
+          # failure is expected and ignored. Startup records are the pass condition.
           (cd "$TREE" && XNU_BOOTSTRAP=1 bash scripts/build-xnu-4k-baseline.sh) || true
           OBJ_DIR="$TREE/build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837"
           test -f "$OBJ_DIR/osfmk/DEVELOPMENT/startup.o.json"
           if [ ! -f "$OBJ_DIR/link.filelist" ] && [ -f "$OBJ_DIR/justlto.o" ]; then
             { echo "$OBJ_DIR/justlto.o"; [ -f "$OBJ_DIR/nonltolink.filelist" ] && cat "$OBJ_DIR/nonltolink.filelist"; } > "$OBJ_DIR/link.filelist"
           fi
+          rm -f "$OBJ_DIR/mach.development.bcm2837.unstripped.noctf"
 
           # Build all board archives
           if [ -d "$TREE/refer/IOStorageFamily" ]; then
