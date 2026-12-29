@@ -130,17 +130,17 @@ jobs:
             cmake ninja-build make flex bison autoconf automake libtool \
             pkg-config libblocksruntime-dev uuid-dev libssl-dev libxml2-dev \
             mtools device-tree-compiler unifdef tcsh python3-yaml zlib1g-dev libbz2-dev
-          # Ubuntu 24.04 default clang-18 miscompiles arm64e C++ member-function-pointer
-          # ptrauth calls (e.g. IOService::_Dispatch signs with one discriminator and
-          # authenticates with another -> instant FPAC trap on hardware). Install LLVM 21.
+          # Ubuntu 24.04 clang-18 and LLVM 21 miscompile arm64e C++ member-function-pointer
+          # ptrauth casts in IOService::_Dispatch (36 discriminator mismatches -> instant FPAC
+          # trap on hardware). Install LLVM 24 (includes the LLVM 22/23 ptrauth fix).
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble main" | sudo tee /etc/apt/sources.list.d/llvm-24.list
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            clang-21 lld-21 llvm-21 llvm-21-dev libclang-21-dev
+            clang-24 lld-24 llvm-24 llvm-24-dev libclang-24-dev
           for tool in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip llvm-config; do
-            sudo ln -sf "/usr/bin/${tool}-21" "/usr/local/bin/${tool}"
-            sudo ln -sf "/usr/bin/${tool}-21" "/usr/bin/${tool}"
+            sudo ln -sf "/usr/bin/${tool}-24" "/usr/local/bin/${tool}"
+            sudo ln -sf "/usr/bin/${tool}-24" "/usr/bin/${tool}"
           done
           export PATH="/usr/local/bin:$PATH"
           clang --version
@@ -169,7 +169,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /home/runner/.local/xnu-linux
-          key: xnu-linux-tc-v4-llvm21-${{ runner.os }}-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**', 'UniXNU/scripts/linux/setup-toolchain.py', 'UniXNU/scripts/linux/iig-port-darwin-target.patch') }}
+          key: xnu-linux-tc-v5-llvm24-${{ runner.os }}-${{ hashFiles('xnu-linux-toolchain/bootstrap.sh', 'xnu-linux-toolchain/toolchain/**', 'UniXNU/scripts/linux/setup-toolchain.py', 'UniXNU/scripts/linux/iig-port-darwin-target.patch') }}
 
       - name: Bootstrap xnu-linux-toolchain (cache miss only)
         if: steps.tc-cache.outputs.cache-hit != 'true'
